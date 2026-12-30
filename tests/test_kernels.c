@@ -847,12 +847,50 @@ static void test_altivec_exp2(void) {
 #endif
 }
 
+static void test_matmul_q4x4(void) {
+    const int ns[3] = {32, 96, 576};
+    const int d = 12;
+    for (int t = 0; t < 3; t++) {
+        int n = ns[t];
+        size_t bytes = (size_t)d * q4_g4_row_bytes(n);
+        float *w_f32 = (float *)alloc_aligned32((size_t)d * n * sizeof(float));
+        float *w_dq = (float *)alloc_aligned32((size_t)d * n * sizeof(float));
+        uint8_t *w = (uint8_t *)alloc_aligned32(bytes);
+        float *x = (float *)alloc_aligned32(n * sizeof(float));
+        int8_t *xq = (int8_t *)alloc_aligned32(n);
+        float *xs = (float *)alloc_aligned32((n / 32) * sizeof(float));
+        int32_t *xsum = (int32_t *)alloc_aligned32((n / 32) * sizeof(int32_t));
+        float *ref = (float *)alloc_aligned32(d * sizeof(float));
+        float *out = (float *)alloc_aligned32(d * sizeof(float));
+        float *row = (float *)alloc_aligned32(n * sizeof(float));
+        fill_det(w_f32, d * n, 0x2468u + n);
+        fill_det(x, n, 0x1357u + n);
+        pack_q4_g4_matrix(w_f32, w, w_dq, d, n);
+        quantize_row_q8_scalar(x, xq, xs, xsum, n);
+        matmul_q4_g4_scalar(ref, xq, xs, xsum, w, n, d);
+        assert(q4x4_pack_inplace(w, n, 7) == -1);
+        assert(q4x4_pack_inplace(w, n, d) == 0);
+        matmul_q4x4_scalar(out, xq, xs, xsum, w, n, d);
+        assert_vec_near(out, ref, d, 1e-5f, "matmul_q4x4_scalar vs q4_g4");
+        matmul_q4x4(out, xq, xs, xsum, w, n, d);
+        assert_vec_near(out, ref, d, 1e-3f, "matmul_q4x4 dispatch vs q4_g4");
+        for (int i = 0; i < d; i++) {
+            dequantize_q4x4_row(row, w, i, n);
+            assert_vec_near(row, w_dq + (size_t)i * n, n, 1e-6f, "dequantize_q4x4_row");
+        }
+        free_aligned32(w_f32); free_aligned32(w_dq); free_aligned32(w); free_aligned32(x); free_aligned32(xq);
+        free_aligned32(xs); free_aligned32(xsum); free_aligned32(ref); free_aligned32(out); free_aligned32(row);
+    }
+    printf("PASS test_matmul_q4x4\n");
+}
+
 int main(void) {
     test_alloc_aligned32();
     test_altivec_dst_control();
     test_quantize_row_q8();
     test_matmul_q4_g4_zero_point();
     test_matmul_q4_g4_multi_row();
+    test_matmul_q4x4();
     test_matmul_q8_0_multi_row();
     test_rmsnorm();
     test_altivec_exp2();

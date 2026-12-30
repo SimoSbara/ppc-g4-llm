@@ -207,6 +207,7 @@ typedef struct {
     float *q_norm_owned;
     float *k_norm_owned;
     float *rms_ffn_owned;
+    int q4x4; /* weights repacked to Q4_G4x4 */
 } LayerWeights;
 
 typedef struct {
@@ -220,6 +221,7 @@ typedef struct {
     const float *rms_final_weight;        /* [dim] */
     float *rms_final_owned;
     const uint8_t *wcls;                  /* Q4_G4 [vocab_size, dim] or NULL if tied */
+    int q4x4;                             /* embedding/wcls repacked to Q4_G4x4 */
 } G4LMModel;
 
 static const uint8_t *mmap_take_tensor(const uint8_t *base, size_t total_size,
@@ -633,6 +635,37 @@ int sample_token(float *logits, int vocab_size, float temperature,
  * 7. Transformer Forward Pass (GQA + KV Cache + SwiGLU)
  * ============================================================================ */
 
+/* Q4 matmul on either the file layout or the interleaved layout. */
+static inline void matmul_q4(int q4x4, float *xout, const RunState *s, const uint8_t *w, int n, int d) {
+    if (q4x4) matmul_q4x4(xout, s->xq, s->x_scales, s->x_sum_blk, w, n, d);
+    else matmul_q4_g4(xout, s->xq, s->x_scales, s->x_sum_blk, w, n, d);
+}
+
+/* Repack all Q4 tensors in place (copy-on-write private mapping; the file is untouched). */
+int g4lm_interleave(G4LMModel *m) {
+    const G4LMHeader *h = &m->header;
+    int dim = (int)h->dim, hidden = (int)h->hidden_dim, vocab = (int)h->vocab_size;
+    int q_dim = (int)(g4lm_head_dim(h) * h->n_heads);
+    int qkv_dim = q_dim + 2 * (int)(g4lm_head_dim(h) * h->n_kv_heads);
+    const uint8_t *head = m->wcls ? m->wcls
+        : ((h->flags & G4LM_FLAG_EMBED_Q4) ? m->token_embedding_table : NULL);
+    int embed_q4 = (h->flags & G4LM_FLAG_EMBED_Q4) != 0;
+    if ((dim | hidden | qkv_dim) % 4 != 0 || ((head || embed_q4) && vocab % 4 != 0)) return -1;
+    if (mprotect((void *)m->mmap_base, m->mmap_size, PROT_READ | PROT_WRITE) != 0) return -1;
+    for (uint32_t l = 0; l < h->n_layers; l++) {
+        LayerWeights *lw = &m->layers[l];
+        if (q4x4_pack_inplace((uint8_t *)lw->wqkv, dim, qkv_dim) != 0 ||
+            q4x4_pack_inplace((uint8_t *)lw->wo, q_dim, dim) != 0 ||
+            q4x4_pack_inplace((uint8_t *)lw->w_gate_up, dim, 2 * hidden) != 0 ||
+            q4x4_pack_inplace((uint8_t *)lw->w_down, hidden, dim) != 0) return -2;
+        lw->q4x4 = 1;
+    }
+    if (embed_q4 && q4x4_pack_inplace((uint8_t *)m->token_embedding_table, dim, vocab) != 0) return -2;
+    if (m->wcls && q4x4_pack_inplace((uint8_t *)m->wcls, dim, vocab) != 0) return -2;
+    m->q4x4 = 1;
+    return mprotect((void *)m->mmap_base, m->mmap_size, PROT_READ) == 0 ? 0 : -2;
+}
+
 static void gqa_attention_layer(const G4LMHeader *h, const LayerWeights *lw,
                                 RunState *s, int layer_idx, int pos) {
     int dim = (int)h->dim;
@@ -645,7 +678,7 @@ static void gqa_attention_layer(const G4LMHeader *h, const LayerWeights *lw,
 
     rmsnorm(s->xb, s->x, lw->rms_att_weight, dim, h->rms_norm_eps);
     quantize_row_q8(s->xb, s->xq, s->x_scales, s->x_sum_blk, dim);
-    matmul_q4_g4(s->qkv, s->xq, s->x_scales, s->x_sum_blk, lw->wqkv, dim, qkv_dim);
+    matmul_q4(lw->q4x4, s->qkv, s, lw->wqkv, dim, qkv_dim);
     if (lw->bqkv) {
         for (int i = 0; i < qkv_dim; i++) s->qkv[i] += lw->bqkv[i];
     }
@@ -700,7 +733,7 @@ static void gqa_attention_layer(const G4LMHeader *h, const LayerWeights *lw,
     }
 
     quantize_row_q8(s->xb, s->xq, s->x_scales, s->x_sum_blk, q_dim);
-    matmul_q4_g4(s->xb2, s->xq, s->x_scales, s->x_sum_blk, lw->wo, q_dim, dim);
+    matmul_q4(lw->q4x4, s->xb2, s, lw->wo, q_dim, dim);
     for (int i = 0; i < dim; i++) s->x[i] += s->xb2[i];
 }
 
@@ -710,11 +743,10 @@ static void swiglu_ffn_layer(const G4LMHeader *h, const LayerWeights *lw, RunSta
 
     rmsnorm(s->xb, s->x, lw->rms_ffn_weight, dim, h->rms_norm_eps);
     quantize_row_q8(s->xb, s->xq, s->x_scales, s->x_sum_blk, dim);
-    matmul_q4_g4(s->gate_up, s->xq, s->x_scales, s->x_sum_blk,
-                 lw->w_gate_up, dim, 2 * hidden_dim);
+    matmul_q4(lw->q4x4, s->gate_up, s, lw->w_gate_up, dim, 2 * hidden_dim);
     silu_mul_scalar(s->hb, s->gate_up, s->gate_up + hidden_dim, hidden_dim);
     quantize_row_q8(s->hb, s->xq, s->x_scales, s->x_sum_blk, hidden_dim);
-    matmul_q4_g4(s->xb, s->xq, s->x_scales, s->x_sum_blk, lw->w_down, hidden_dim, dim);
+    matmul_q4(lw->q4x4, s->xb, s, lw->w_down, hidden_dim, dim);
     for (int i = 0; i < dim; i++) s->x[i] += s->xb[i];
 }
 
@@ -742,7 +774,9 @@ float *transformer_forward(const G4LMModel *m, RunState *s, int token, int pos) 
     int vocab_size = (int)h->vocab_size;
     int embed_q4 = (h->flags & G4LM_FLAG_EMBED_Q4) != 0;
 
-    if (embed_q4) {
+    if (embed_q4 && m->q4x4) {
+        dequantize_q4x4_row(s->x, m->token_embedding_table, token, dim);
+    } else if (embed_q4) {
         dequantize_q4_g4_row(s->x, m->token_embedding_table, token, dim);
     } else {
         dequantize_q8_0_row(s->x, m->token_embedding_table, token, dim);
@@ -756,11 +790,9 @@ float *transformer_forward(const G4LMModel *m, RunState *s, int token, int pos) 
     rmsnorm(s->xb, s->x, m->rms_final_weight, dim, h->rms_norm_eps);
     quantize_row_q8(s->xb, s->xq, s->x_scales, s->x_sum_blk, dim);
     if (m->wcls) {
-        matmul_q4_g4(s->logits, s->xq, s->x_scales, s->x_sum_blk,
-                     m->wcls, dim, vocab_size);
+        matmul_q4(m->q4x4, s->logits, s, m->wcls, dim, vocab_size);
     } else if (embed_q4) {
-        matmul_q4_g4(s->logits, s->xq, s->x_scales, s->x_sum_blk,
-                     m->token_embedding_table, dim, vocab_size);
+        matmul_q4(m->q4x4, s->logits, s, m->token_embedding_table, dim, vocab_size);
     } else {
         matmul_q8_0(s->logits, s->xq, s->x_scales,
                     m->token_embedding_table, dim, vocab_size);
@@ -790,7 +822,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage:\n"
             "  %s <model.g4lm> [-m generate|chat] [-p <prompt>] [-s <system>]\n"
-            "                  [-n <steps>] [-t <temp>] [--top-p <p>] [--seed <n>]\n"
+            "                  [-n <steps>] [-t <temp>] [--top-p <p>] [--seed <n>] [--interleave]\n"
             "  %s <model.g4lm> --tokenize <text>\n",
             prog, prog);
 }
@@ -1037,6 +1069,7 @@ int main(int argc, char **argv) {
         return rc;
     }
 
+    int interleave = 0;
     GenerateConfig cfg = { "generate", "", NULL, 64, 0.0f, 0.9f, 42ULL };
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
@@ -1053,11 +1086,23 @@ int main(int argc, char **argv) {
             cfg.top_p = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             cfg.seed = (uint64_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--interleave") == 0) {
+            interleave = 1;
         } else {
             print_usage(argv[0]);
             g4lm_free(&model);
             return 1;
         }
+    }
+
+    if (interleave) {
+        double t0 = time_in_sec();
+        if (g4lm_interleave(&model) != 0) {
+            fprintf(stderr, "Failed to interleave weights\n");
+            g4lm_free(&model);
+            return 1;
+        }
+        fprintf(stderr, "[weights interleaved in %.2f s]\n", time_in_sec() - t0);
     }
 
     int rc = 0;

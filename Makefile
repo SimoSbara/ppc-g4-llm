@@ -40,6 +40,8 @@ check_altivec:
 	  '#include <stdbool.h>' \
 	  'float fabsf(float); float roundf(float); float sqrtf(float);' \
 	  'float expf(float); float cosf(float); float sinf(float);' \
+	  'void *malloc(size_t); void free(void *);' \
+	  'void *memcpy(void *, const void *, size_t); void *memset(void *, int, size_t);' \
 	  '#define G4LM_BLOCK_SIZE 32' \
 	  'static inline float READ_BEF32(const uint8_t *p) { float f; __builtin_memcpy(&f, p, 4); return f; }' \
 	  'static inline size_t soa_scales_padded(int n) { size_t s = (size_t)(n / G4LM_BLOCK_SIZE) * 4; return (s + 15u) & ~15u; }' \

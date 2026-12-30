@@ -167,6 +167,68 @@ void dequantize_q8_0_row(float *out, const uint8_t *w, int row, int dim) {
 }
 
 /* ============================================================================
+ * Q4_G4x4: rows interleaved in groups of 4. Each block holds 4 Big-Endian scales
+ * followed by 4 x 16 weight bytes (80 bytes), so matmul reads memory sequentially.
+ * Requires d % 4 == 0. Never larger than Q4_G4, so it can be packed in place.
+ * ============================================================================ */
+#define Q4X4_BLOCK_BYTES 80
+
+int q4x4_pack_inplace(uint8_t *w, int n, int d) {
+    int n_blocks = n / G4LM_BLOCK_SIZE;
+    size_t sp = soa_scales_padded(n);
+    size_t rb = sp + (size_t)n_blocks * 16;
+    uint8_t *tmp;
+    uint8_t *o = w;
+    if (d % 4 != 0) return -1;
+    tmp = (uint8_t *)malloc(rb * 4);
+    if (!tmp) return -1;
+    for (int i = 0; i < d; i += 4) {
+        memcpy(tmp, w + (size_t)i * rb, rb * 4);
+        for (int b = 0; b < n_blocks; b++, o += Q4X4_BLOCK_BYTES) {
+            for (int r = 0; r < 4; r++) {
+                memcpy(o + r * 4, tmp + (size_t)r * rb + (size_t)b * 4, 4);
+                memcpy(o + 16 + r * 16, tmp + (size_t)r * rb + sp + (size_t)b * 16, 16);
+            }
+        }
+    }
+    free(tmp);
+    return 0;
+}
+
+void matmul_q4x4_scalar(float *xout, const int8_t *xq, const float *xs,
+                        const int32_t *x_sum_block, const uint8_t *w, int n, int d) {
+    int n_blocks = n / G4LM_BLOCK_SIZE;
+    const uint8_t *p = w;
+    for (int i = 0; i + 4 <= d; i += 4) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int b = 0; b < n_blocks; b++, p += Q4X4_BLOCK_BYTES) {
+            const int8_t *xb = xq + (size_t)b * G4LM_BLOCK_SIZE;
+            for (int r = 0; r < 4; r++) {
+                const uint8_t *q = p + 16 + r * 16;
+                int32_t s = 0;
+                for (int j = 0; j < 16; j++) s += xb[j] * (q[j] & 15) + xb[j + 16] * (q[j] >> 4);
+                acc[r] += (float)(s - 8 * x_sum_block[b]) * (READ_BEF32(p + r * 4) * xs[b]);
+            }
+        }
+        for (int r = 0; r < 4; r++) xout[i + r] = acc[r];
+    }
+}
+
+void dequantize_q4x4_row(float *out, const uint8_t *w, int row, int dim) {
+    int n_blocks = dim / G4LM_BLOCK_SIZE;
+    int r = row & 3;
+    const uint8_t *p = w + (size_t)(row >> 2) * (size_t)n_blocks * Q4X4_BLOCK_BYTES;
+    for (int b = 0; b < n_blocks; b++, p += Q4X4_BLOCK_BYTES, out += G4LM_BLOCK_SIZE) {
+        float s = READ_BEF32(p + r * 4);
+        const uint8_t *q = p + 16 + r * 16;
+        for (int j = 0; j < 16; j++) {
+            out[j]      = (float)((int)(q[j] & 15) - 8) * s;
+            out[j + 16] = (float)((int)(q[j] >> 4) - 8) * s;
+        }
+    }
+}
+
+/* ============================================================================
  * AltiVec Data Stream Touch (vec_dst) control word helper
  * ============================================================================ */
 
@@ -426,6 +488,46 @@ void matmul_q4_g4_altivec(float *xout, const int8_t *xq, const float *xs,
     }
 
     vec_dss(0);
+}
+
+void matmul_q4x4_altivec(float *xout, const int8_t *xq, const float *xs,
+                         const int32_t *x_sum_block, const uint8_t *w, int n, int d) {
+    int n_blocks = n / G4LM_BLOCK_SIZE;
+    const uint8_t *p = w;
+    const __vector unsigned char v_mask = vec_splat_u8(15);
+    const __vector unsigned char v_shift4 = vec_splat_u8(4);
+    const __vector unsigned int v_three = vec_splat_u32(3);
+    const __vector signed int v_zero = vec_splat_s32(0);
+    const __vector float v_zero_f = (__vector float){0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i + 4 <= d; i += 4) {
+        __vector float v_acc = v_zero_f;
+        for (int b = 0; b < n_blocks; b++, p += Q4X4_BLOCK_BYTES) {
+            __asm__ volatile("dcbt 0,%0" : : "r"(p + 160));
+            __asm__ volatile("dcbt 0,%0" : : "r"(p + 192));
+            __asm__ volatile("dcbt 0,%0" : : "r"(p + 224));
+            const int8_t *xb = xq + (size_t)b * G4LM_BLOCK_SIZE;
+            __vector signed char x_lo = vec_ld(0, xb);
+            __vector signed char x_hi = vec_ld(16, xb);
+            __vector signed int r0 = altivec_q4_block_sumv(p + 16, x_lo, x_hi, v_mask, v_shift4, v_zero);
+            __vector signed int r1 = altivec_q4_block_sumv(p + 32, x_lo, x_hi, v_mask, v_shift4, v_zero);
+            __vector signed int r2 = altivec_q4_block_sumv(p + 48, x_lo, x_hi, v_mask, v_shift4, v_zero);
+            __vector signed int r3 = altivec_q4_block_sumv(p + 64, x_lo, x_hi, v_mask, v_shift4, v_zero);
+            __vector signed int v_dots = altivec_pack_lane3_s32(r0, r1, r2, r3);
+            __vector signed int v_zp = vec_lde(0, x_sum_block + b);
+            v_zp = vec_splat(vec_perm(v_zp, v_zp, vec_lvsl(0, x_sum_block + b)), 0);
+            __vector float v_xs = vec_lde(0, xs + b);
+            v_xs = vec_splat(vec_perm(v_xs, v_xs, vec_lvsl(0, xs + b)), 0);
+            __vector float v_f = vec_ctf(vec_sub(v_dots, vec_sl(v_zp, v_three)), 0);
+            v_acc = vec_madd(vec_madd(v_f, v_xs, v_zero_f), vec_ld(0, (const float *)p), v_acc);
+        }
+        if ((((uintptr_t)(xout + i)) & 15u) == 0u) {
+            vec_st(v_acc, 0, xout + i);
+        } else {
+            float tmp[4] __attribute__((aligned(16)));
+            vec_st(v_acc, 0, tmp);
+            for (int r = 0; r < 4; r++) xout[i + r] = tmp[r];
+        }
+    }
 }
 
 /* Dot product of one 32-element Q8_0 block (signed int8 x signed int8 -> int32).
@@ -694,6 +796,15 @@ static inline void matmul_q4_g4(float *xout, const int8_t *xq, const float *xs,
     matmul_q4_g4_altivec(xout, xq, xs, x_sum_block, w, n, d);
 #else
     matmul_q4_g4_scalar(xout, xq, xs, x_sum_block, w, n, d);
+#endif
+}
+
+static inline void matmul_q4x4(float *xout, const int8_t *xq, const float *xs,
+                               const int32_t *x_sum_block, const uint8_t *w, int n, int d) {
+#ifdef __ALTIVEC__
+    matmul_q4x4_altivec(xout, xq, xs, x_sum_block, w, n, d);
+#else
+    matmul_q4x4_scalar(xout, xq, xs, x_sum_block, w, n, d);
 #endif
 }
 
