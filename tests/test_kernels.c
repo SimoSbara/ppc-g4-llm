@@ -884,6 +884,71 @@ static void test_matmul_q4x4(void) {
     printf("PASS test_matmul_q4x4\n");
 }
 
+static void test_fast_kernels(void) {
+    const int dims[3] = {8, 64, 128};
+    const int count = 23;
+    for (int k = 0; k < 3; k++) {
+        int dim = dims[k];
+        float *q = (float *)alloc_aligned32(4 * dim * sizeof(float));
+        float *kv = (float *)alloc_aligned32((size_t)count * dim * sizeof(float));
+        float *a = (float *)alloc_aligned32((count + 4 * dim) * sizeof(float));
+        float *b = (float *)alloc_aligned32((count + 4 * dim) * sizeof(float));
+        float *c = (float *)alloc_aligned32(dim * sizeof(float));
+        float *sn = (float *)alloc_aligned32(dim * sizeof(float));
+        fill_det(q, 4 * dim, 0x11u + dim); fill_det(kv, count * dim, 0x22u + dim);
+        for (int n = 1; n <= count; n++) {
+            attn_scores_scalar(a, q, kv, dim, n, 0.125f);
+            attn_scores(b, q, kv, dim, n, 0.125f);
+            assert_vec_near(b, a, n, 1e-5f, "attn_scores");
+            memset(a, 0, dim * sizeof(float)); memset(b, 0, dim * sizeof(float));
+            attn_mix_scalar(a, q, kv, dim, n < 4 * dim ? n : 4 * dim);
+            attn_mix(b, q, kv, dim, n < 4 * dim ? n : 4 * dim);
+            assert_vec_near(b, a, dim, 1e-5f, "attn_mix");
+        }
+        for (int i = 0; i < dim; i++) { c[i] = cosf((float)i); sn[i] = sinf((float)i); }
+        memcpy(a, q, 4 * dim * sizeof(float)); memcpy(b, q, 4 * dim * sizeof(float));
+        rope_scalar(a, 4, dim, c, sn); rope(b, 4, dim, c, sn);
+        assert_vec_near(b, a, 4 * dim, 1e-6f, "rope");
+        free_aligned32(q); free_aligned32(kv); free_aligned32(a); free_aligned32(b); free_aligned32(c); free_aligned32(sn);
+    }
+    const int n = 4096;
+    float *g = (float *)alloc_aligned32(n * sizeof(float)), *u = (float *)alloc_aligned32(n * sizeof(float));
+    float *o1 = (float *)alloc_aligned32(n * sizeof(float)), *o2 = (float *)alloc_aligned32(n * sizeof(float));
+    for (int i = 0; i < n; i++) { g[i] = (float)(i - n / 2) * 0.05f; u[i] = 1.0f; }
+    silu_mul_scalar(o1, g, u, n); silu_mul(o2, g, u, n);
+    for (int i = 0; i < n; i++) assert(fabsf(o2[i] - o1[i]) <= 2e-6f * (1.0f + fabsf(o1[i])));
+    fill_det(g, n, 0x77u);
+    assert(argmax(g, n) == argmax_scalar(g, n));
+    g[n - 1] = 1e6f; assert(argmax(g, n) == n - 1);
+    g[0] = 1e6f; assert(argmax(g, n) == 0);
+    free_aligned32(g); free_aligned32(u); free_aligned32(o1); free_aligned32(o2);
+    printf("PASS test_fast_kernels\n");
+}
+
+/* Top-p sampling must pick the same token as a full descending sort. */
+static int cmp_desc_ref(const void *a, const void *b) {
+    float x = ((const ProbIndex *)a)->prob, y = ((const ProbIndex *)b)->prob;
+    return (x < y) - (x > y);
+}
+static void test_topp_reference(void) {
+    enum { N = 2000 };
+    static float p[N]; static ProbIndex ref[N], tmp[N];
+    float sum = 0.0f;
+    for (int i = 0; i < N; i++) { p[i] = 1.0f / (float)(1 + (i * 7919) % N); p[i] *= p[i]; sum += p[i]; }
+    for (int i = 0; i < N; i++) { p[i] /= sum; ref[i].prob = p[i]; ref[i].index = i; }
+    qsort(ref, N, sizeof(ProbIndex), cmp_desc_ref);
+    for (int k = 0; k < 200; k++) {
+        float coin = (float)k / 200.0f, topp = 0.5f + 0.0024f * (float)k;
+        float cum = 0.0f, cdf = 0.0f, cut = (1.0f - topp) / (float)(N - 1);
+        int last = -1, want = -1;
+        for (int i = 0; i < N && ref[i].prob >= cut; i++) { cum += ref[i].prob; last = i; if (cum > topp) break; }
+        want = ref[last].index;
+        for (int i = 0; i <= last; i++) { cdf += ref[i].prob; if (coin * cum < cdf) { want = ref[i].index; break; } }
+        assert(sample_topp(p, N, topp, coin, tmp) == want);
+    }
+    printf("PASS test_topp_reference\n");
+}
+
 int main(void) {
     test_alloc_aligned32();
     test_altivec_dst_control();
@@ -891,6 +956,8 @@ int main(void) {
     test_matmul_q4_g4_zero_point();
     test_matmul_q4_g4_multi_row();
     test_matmul_q4x4();
+    test_fast_kernels();
+    test_topp_reference();
     test_matmul_q8_0_multi_row();
     test_rmsnorm();
     test_altivec_exp2();
