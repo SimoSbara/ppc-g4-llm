@@ -134,8 +134,9 @@ static inline size_t q8_0_row_bytes(int cols) {
     return soa_scales_padded(cols) + (size_t)cols;
 }
 
-#if defined(__APPLE__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && \
-    __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1060
+/* GCC 4.0 on Tiger does not define the version macro at all. */
+#if defined(__APPLE__) && (!defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || \
+    __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1060)
 #define G4LM_NO_POSIX_MEMALIGN 1
 #endif
 

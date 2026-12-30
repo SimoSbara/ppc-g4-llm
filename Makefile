@@ -7,7 +7,7 @@ G4_CFLAGS ?= -O3 -std=c11 -mcpu=7450 -mtune=7450 -maltivec -mabi=altivec -fno-ma
 LDLIBS := -lm
 BUILD_DIR := build
 
-.PHONY: host test g4 test_g4 check_altivec clean
+.PHONY: host test g4 test_g4 test_g4_scalar check_altivec clean
 
 host:
 	@mkdir -p $(BUILD_DIR)
@@ -26,6 +26,12 @@ test_g4:
 	@mkdir -p $(BUILD_DIR)
 	$(G4_CC) $(G4_CFLAGS) -DPPC_LLM_NO_MAIN tests/test_kernels.c $(LDLIBS) -o $(BUILD_DIR)/test_kernels_g4
 	./$(BUILD_DIR)/test_kernels_g4
+
+# Apple GCC enables AltiVec from -mcpu=7450 alone, so it must be disabled explicitly.
+test_g4_scalar:
+	@mkdir -p $(BUILD_DIR)
+	$(G4_CC) $(filter-out -maltivec -mabi=altivec,$(G4_CFLAGS)) -mno-altivec -DPPC_LLM_NO_MAIN tests/test_kernels.c $(LDLIBS) -o $(BUILD_DIR)/test_kernels_g4_scalar
+	./$(BUILD_DIR)/test_kernels_g4_scalar
 
 check_altivec:
 	@printf '%s\n' \
