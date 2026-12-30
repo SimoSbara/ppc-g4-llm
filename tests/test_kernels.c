@@ -819,6 +819,34 @@ static void test_altivec_dst_control(void) {
     printf("PASS test_altivec_dst_control\n");
 }
 
+static void test_altivec_exp2(void) {
+#if defined(__ALTIVEC__) && defined(PPC_LLM_HAS_ALTIVEC)
+    /* Relative error: an absolute tolerance hides large errors on small values. */
+    float in[4] __attribute__((aligned(16)));
+    float out[4] __attribute__((aligned(16)));
+    double worst = 0.0;
+    for (int i = 0; i <= 126 * 64; i += 4) {
+        for (int k = 0; k < 4; k++) {
+            int s = i + k <= 126 * 64 ? i + k : 126 * 64;
+            in[k] = -(float)s / 64.0f;
+        }
+        vec_st(altivec_exp2_f32(vec_ld(0, in)), 0, out);
+        for (int k = 0; k < 4; k++) {
+            double ref = exp((double)in[k] * 0.69314718055994530942);
+            double err = fabs((double)out[k] / ref - 1.0);
+            if (err > worst) worst = err;
+        }
+    }
+    if (worst > 1e-6) {
+        fprintf(stderr, "FAIL altivec_exp2_f32: max relative error %g\n", worst);
+        exit(1);
+    }
+    printf("PASS test_altivec_exp2 (max relative error %.2g)\n", worst);
+#else
+    printf("SKIP test_altivec_exp2 (AltiVec not enabled)\n");
+#endif
+}
+
 int main(void) {
     test_alloc_aligned32();
     test_altivec_dst_control();
@@ -827,6 +855,7 @@ int main(void) {
     test_matmul_q4_g4_multi_row();
     test_matmul_q8_0_multi_row();
     test_rmsnorm();
+    test_altivec_exp2();
     test_softmax();
     test_rope();
     test_silu_mul();

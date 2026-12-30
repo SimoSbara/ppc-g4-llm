@@ -604,7 +604,30 @@ static inline float altivec_max_f32(const float *x, int size) {
     return max_val;
 }
 
-/* Softmax using vec_max and vec_expte (2^(z * log2(e))).
+/* 2^x for x in [-126, 127]: exact power of two times a degree-5 polynomial on the
+ * fractional part. vec_expte alone is only a coarse estimate on real G4 hardware. */
+static inline __vector float altivec_exp2_f32(__vector float x) {
+    const __vector float c0 = (__vector float){1.0f, 1.0f, 1.0f, 1.0f}; /* exact at integers */
+    const __vector float c1 = (__vector float){6.9315308e-1f, 6.9315308e-1f, 6.9315308e-1f, 6.9315308e-1f};
+    const __vector float c2 = (__vector float){2.4015361e-1f, 2.4015361e-1f, 2.4015361e-1f, 2.4015361e-1f};
+    const __vector float c3 = (__vector float){5.5826318e-2f, 5.5826318e-2f, 5.5826318e-2f, 5.5826318e-2f};
+    const __vector float c4 = (__vector float){8.9893397e-3f, 8.9893397e-3f, 8.9893397e-3f, 8.9893397e-3f};
+    const __vector float c5 = (__vector float){1.8775767e-3f, 1.8775767e-3f, 1.8775767e-3f, 1.8775767e-3f};
+    const __vector signed int bias = (__vector signed int){127, 127, 127, 127};
+    const __vector unsigned int shift = (__vector unsigned int){23, 23, 23, 23};
+    const __vector float zero = (__vector float){0.0f, 0.0f, 0.0f, 0.0f};
+    __vector float fl = vec_floor(x);
+    __vector float f = vec_sub(x, fl);
+    __vector float p = vec_madd(c5, f, c4);
+    p = vec_madd(p, f, c3);
+    p = vec_madd(p, f, c2);
+    p = vec_madd(p, f, c1);
+    p = vec_madd(p, f, c0);
+    __vector float pow2 = (__vector float)vec_sl(vec_add(vec_cts(fl, 0), bias), shift);
+    return vec_madd(p, pow2, zero);
+}
+
+/* Softmax using vec_max and altivec_exp2_f32 (2^(z * log2(e))).
  * Falls back to scalar for unaligned pointers or size < 4. */
 void softmax_altivec(float *x, int size) {
     if (size <= 0) return;
@@ -628,7 +651,7 @@ void softmax_altivec(float *x, int size) {
     for (; i + 4 <= size; i += 4) {
         __vector float vx = vec_sub(vec_ld(0, x + i), v_max_splat);
         __vector float varg = vec_max(vec_madd(vx, v_log2e, v_zero), v_min_exp);
-        __vector float ve = vec_expte(varg);
+        __vector float ve = altivec_exp2_f32(varg);
         vec_st(ve, 0, x + i);
         v_sum = vec_add(v_sum, ve);
     }
